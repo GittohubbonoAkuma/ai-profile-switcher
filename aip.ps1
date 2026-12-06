@@ -1,21 +1,26 @@
-<#
+﻿<#
   aip - AI Profile switcher
-  Keeps each account's login in its own isolated folder, so you switch
-  accounts instantly without ever logging out.
+  Keep several accounts of your AI tools signed in and switch between them
+  without ever logging out.
 
   Usage:
-    aip add <name> [tool]        create a profile (tool: claude|codex|gemini|web|any)
-    aip list                     show profiles
-    aip run <name> [args...]     launch the profile's CLI with its own login
-    aip web <name> [url]         open a separate browser profile (claude.ai, chatgpt...)
-    aip desktop <name>           open the Claude desktop app as that account
-                                 (created on first use; "main" = your normal account)
-    aip shortcut <name> [desktop] Start-menu shortcut for that account (or on the Desktop)
-    aip shell <name>             open a PowerShell with the profile active
-    aip remove <name>            delete a profile (and its saved login)
+    aip switch <name>            switch the Claude desktop app to that account
+                                 (new name = new account, sign in once; "main" = your first one)
+    aip current                  show which account the Claude app is using
+    aip shortcut <name>          Start-menu shortcut that switches to that account
 
-  How it works: each CLI reads its login/config from a folder chosen by an
-  environment variable. aip points that variable at a per-profile folder.
+    aip add <name> [tool]        CLI profile (tool: claude|codex|gemini|web|any)
+    aip run <name> [args...]     launch that CLI with its own login
+    aip shell <name>             PowerShell with that CLI profile active
+    aip web <name> [url]         separate browser profile (claude.ai, chatgpt...)
+    aip list                     show everything
+    aip remove <name>            delete a profile and its saved login
+
+  How the desktop switch works: the Claude app keeps its login in one data
+  folder. aip closes the app, renames that folder aside under the current
+  account's name, renames the chosen account's folder into place, and reopens
+  the app. Renaming is instant, nothing is copied and nothing is logged out.
+  Big shared downloads (vm_bundles, claude-code) move with whoever is active.
 #>
 param([Parameter(Position=0)][string]$Cmd = 'list',
       [Parameter(Position=1)][string]$Name,
@@ -23,17 +28,16 @@ param([Parameter(Position=0)][string]$Cmd = 'list',
 
 $Root = Join-Path $env:USERPROFILE '.aip'
 $Db   = Join-Path $Root 'profiles.json'
+$Log  = Join-Path $Root 'switch.log'
 New-Item -ItemType Directory -Force $Root | Out-Null
 
-# tool -> how to isolate it
+# ---------- CLI profiles ----------
 $Tools = @{
   claude = @{ exe = 'claude'; vars = @('CLAUDE_CONFIG_DIR') }
   codex  = @{ exe = 'codex';  vars = @('CODEX_HOME') }
   gemini = @{ exe = 'gemini'; vars = @('GEMINI_CLI_HOME') }
-  # 'any' = generic: fake the home folder (works for most CLIs that store auth in ~)
-  any    = @{ exe = $null;    vars = @('HOME','USERPROFILE') }
+  any    = @{ exe = $null;    vars = @('HOME','USERPROFILE') }   # generic: private home folder
 }
-
 function Get-Profiles {
   if (Test-Path $Db) { $h = @{}; (Get-Content $Db -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value }; $h } else { @{} }
 }
@@ -49,16 +53,98 @@ function Set-ProfileEnv($prof) {
   $env:AIP_PROFILE = $Name
 }
 
-$PendingFile = Join-Path $Root 'login-pending'
-function Get-ClaudeExe {
-  $e = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
-  if (-not $e -or -not (Test-Path $e)) { $e = Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Select-Object -First 1 -ExpandProperty ExecutablePath }
-  if (-not $e) { throw 'Claude desktop app not found.' }
-  $e
+# ---------- Claude desktop app ----------
+$Shared = @('vm_bundles', 'claude-code')   # large downloads, same for every account
+$Marker = '.aip-account'
+
+function Get-AppData {
+  # The app's data folder. AIP_APP_DATA overrides it (used for testing).
+  if ($env:AIP_APP_DATA) { return $env:AIP_APP_DATA }
+  $base = Join-Path $env:LOCALAPPDATA 'Claude-Data'
+  $d = Get-ChildItem $base -Directory -Filter 'claude_*' -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($d) { return $d.FullName }
+  $d = Join-Path $env:APPDATA 'Claude'
+  if (Test-Path $d) { return $d }
+  throw 'Could not find the Claude app data folder.'
+}
+function Get-Stash($data, $acct) { Join-Path (Split-Path $data) ("aip-" + $acct) }
+function Get-Current($data) {
+  $m = Join-Path $data $Marker
+  if (Test-Path $m) { (Get-Content $m -Raw).Trim() } else { 'main' }
+}
+function Write-Log($msg) { "$(Get-Date -Format s)  $msg" | Add-Content $Log -Encoding utf8 }
+function Move-Retry($from, $to) {
+  for ($i = 0; $i -lt 40; $i++) {
+    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return }
+    catch { Start-Sleep -Milliseconds 500 }
+  }
+  throw "Could not move '$from' (still in use)."
+}
+function Stop-ClaudeApp {
+  if ($env:AIP_NO_APP) { return }
+  $procs = Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*Claude*' -or $_.Path -like '*AnthropicClaude*' }
+  $procs | ForEach-Object { [void]$_.CloseMainWindow() }
+  for ($i = 0; $i -lt 20 -and (Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*Claude*' -or $_.Path -like '*AnthropicClaude*' }); $i++) { Start-Sleep -Milliseconds 500 }
+  Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*Claude*' -or $_.Path -like '*AnthropicClaude*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep 2
+}
+function Start-ClaudeApp {
+  if ($env:AIP_NO_APP) { return }
+  $app = Get-StartApps | Where-Object { $_.Name -eq 'Claude' } | Select-Object -First 1
+  if ($app) { Start-Process "shell:AppsFolder\$($app.AppID)"; return }
+  $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe"
+  if (Test-Path $exe) { Start-Process $exe }
+}
+function Invoke-Switch($target) {
+  # Runs outside the app, because closing the app ends everything started inside it.
+  $data = Get-AppData
+  $cur = Get-Current $data
+  Write-Log "switch $cur -> $target"
+  if ($cur -eq $target) { Start-ClaudeApp; return }
+  $dst = Get-Stash $data $target
+  Stop-ClaudeApp
+  try {
+    # 1. take the shared downloads out so they stay with the active account
+    $tmp = Join-Path (Split-Path $data) 'aip-shared'
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    foreach ($s in $Shared) { $src = Join-Path $data $s; if (Test-Path $src) { Move-Retry $src (Join-Path $tmp $s) } }
+    # 2. current account aside, target account in (or a fresh folder for a new account)
+    Set-Content (Join-Path $data $Marker) $cur -Encoding utf8
+    Move-Retry $data (Get-Stash $data $cur)
+    if (Test-Path $dst) { Move-Retry $dst $data } else { New-Item -ItemType Directory $data | Out-Null }
+    Set-Content (Join-Path $data $Marker) $target -Encoding utf8
+    # 3. shared downloads back in
+    foreach ($s in $Shared) { $src = Join-Path $tmp $s; if (Test-Path $src) { Move-Retry $src (Join-Path $data $s) } }
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+    Write-Log "ok, now $target"
+  } catch {
+    Write-Log "FAILED: $_"
+    # put things back if the active folder went missing
+    if (-not (Test-Path $data) -and (Test-Path (Get-Stash $data $cur))) { Move-Item (Get-Stash $data $cur) $data }
+    foreach ($s in $Shared) { $src = Join-Path $tmp $s; if ((Test-Path $src) -and -not (Test-Path (Join-Path $data $s))) { Move-Item $src (Join-Path $data $s) } }
+  }
+  Start-ClaudeApp
 }
 
 $p = Get-Profiles
 switch ($Cmd) {
+  'switch' {
+    if (-not $Name) { throw 'Usage: aip switch <name>' }
+    if ($Name -notmatch '^[A-Za-z0-9_-]+$') { throw 'Use letters, numbers, - or _ only.' }
+    $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
+    if ($env:AIP_INLINE) { Invoke-Switch $Name; break }
+    # Start the worker outside the Claude app's process tree so it survives the app closing.
+    $cmdline = "powershell.exe -NoProfile -WindowStyle Hidden -File `"$script`" do-switch $Name"
+    Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdline } | Out-Null
+    Write-Host "Switching Claude to '$Name'... the app will close and reopen." -ForegroundColor Green
+  }
+  'do-switch' { Invoke-Switch $Name }
+  'current' {
+    $data = Get-AppData
+    "Claude app account: " + (Get-Current $data)
+    $others = Get-ChildItem (Split-Path $data) -Directory -Filter 'aip-*' | Where-Object Name -ne 'aip-shared' | ForEach-Object { $_.Name.Substring(4) }
+    if ($others) { "Also signed in (switch to any): " + ($others -join ', ') }
+  }
   'add' {
     if (-not $Name) { throw 'Usage: aip add <name> [claude|codex|gemini|web|any]' }
     $tool = if ($Rest) { $Rest[0] } else { 'claude' }
@@ -69,7 +155,9 @@ switch ($Cmd) {
     Write-Host "Added '$Name' ($tool). First launch: log in once, it is remembered." -ForegroundColor Green
   }
   'list' {
-    if ($p.Count -eq 0) { Write-Host 'No profiles yet. Try: aip add work claude'; break }
+    try { & $PSCommandPath current } catch {}
+    if ($p.Count -eq 0) { break }
+    'CLI / web profiles:'
     $p.GetEnumerator() | Sort-Object Name | ForEach-Object {
       $mark = if ($env:AIP_PROFILE -eq $_.Name) { '*' } else { ' ' }
       '{0} {1,-16} {2}' -f $mark, $_.Name, $_.Value.tool
@@ -78,7 +166,6 @@ switch ($Cmd) {
   'run' {
     $prof = Need $p
     if ($prof.tool -eq 'web') { throw "'$Name' is a web profile. Use: aip web $Name" }
-    if ($prof.tool -eq 'desktop') { throw "'$Name' is a desktop profile. Use: aip desktop $Name" }
     $exe = $Tools[$prof.tool].exe
     $args2 = @($Rest)
     if (-not $exe) { $exe = $args2[0]; $args2 = $args2 | Select-Object -Skip 1 }
@@ -107,60 +194,18 @@ switch ($Cmd) {
     if (-not $browser) { throw 'Chrome or Edge not found.' }
     Start-Process $browser "--user-data-dir=`"$dir`" --no-first-run --new-window $url"
   }
-  'desktop' {
-    # Opens the Claude desktop app as this profile: its own window, its own login.
-    if (-not $Name) { throw 'Usage: aip desktop <name>   (or "aip desktop main" for your normal account)' }
-    $exe = Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Select-Object -First 1 -ExpandProperty ExecutablePath
-    if (-not $exe) {
-      $pkg = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1
-      if ($pkg) { $exe = Join-Path $pkg.InstallLocation 'app\Claude.exe' }
-    }
-    if (-not $exe) { $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe" }
-    if (-not (Test-Path $exe)) { throw 'Claude desktop app not found.' }
-    if ($Name -eq 'main') { Start-Process $exe; break }
-    if (-not $p.ContainsKey($Name)) {
-      $p[$Name] = @{ tool = 'desktop'; created = (Get-Date).ToString('s') }; Save-Profiles $p
-      Write-Host "Created desktop profile '$Name'. Log in once in the new window." -ForegroundColor Green
-    }
-    $dir = Join-Path $Root "$Name\desktop"
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    Start-Process $exe "--user-data-dir=`"$dir`""
-  }
-  'login' {
-    # Windows sends the browser's "Open Claude" link to the main app. While a login
-    # is pending, aip takes over claude:// links and passes the next one to <name>.
-    # Needs the browser set to open claude:// links with aip-link.exe (one-time).
-    if (-not $Name) { throw 'Usage: aip login <name>' }
-    Set-Content $PendingFile $Name -Encoding utf8
-    Write-Host "Ready. Now click 'Open Claude' in the browser; it will go to '$Name'." -ForegroundColor Green
-    Write-Host "(Only that one link is redirected; after it, links go to your normal account again.)"
-  }
-  'route' {
-    # Called by Windows with a claude:// link while a login is pending.
-    $link = $Name
-    if ($link -notmatch '^claude://') { break }
-    $target = if (Test-Path $PendingFile) { (Get-Content $PendingFile -Raw).Trim() } else { $null }
-    Remove-Item $PendingFile -ErrorAction SilentlyContinue
-    $exe = Get-ClaudeExe
-    if ($target) { Start-Process $exe "--user-data-dir=`"$(Join-Path $Root "$target\desktop")`" -- `"$link`"" }
-    else { Start-Process $exe "-- `"$link`"" }
-  }
-  'unlogin' { Remove-Item $PendingFile -ErrorAction SilentlyContinue; 'Pending login cancelled.' }
   'shortcut' {
-    # Start-menu shortcut that opens the Claude app as this account (local to this PC).
-    if (-not $Name) { throw 'Usage: aip shortcut <name>   (or "main")' }
-    $where = if ($Rest -and $Rest[0] -eq 'desktop') { [Environment]::GetFolderPath('Desktop') }
-             else { Join-Path ([Environment]::GetFolderPath('Programs')) 'AI Profiles' }
+    if (-not $Name) { throw 'Usage: aip shortcut <name>' }
+    $where = Join-Path ([Environment]::GetFolderPath('Programs')) 'AI Profiles'
     New-Item -ItemType Directory -Force $where | Out-Null
-    $script = Join-Path $Root 'bin\aip.ps1'
-    if (-not (Test-Path $script)) { $script = $PSCommandPath }
+    $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
     $icon = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
     $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $where "Claude - $Name.lnk"))
     $lnk.TargetPath = (Get-Command powershell.exe).Source
-    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File `"$script`" desktop $Name"
+    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File `"$script`" do-switch $Name"
     $lnk.WorkingDirectory = $Root
     if ($icon -and (Test-Path $icon)) { $lnk.IconLocation = "$icon,0" }
-    $lnk.Description = "Open Claude as '$Name'"
+    $lnk.Description = "Switch Claude to '$Name'"
     $lnk.Save()
     Write-Host "Shortcut created: $($lnk.FullName)" -ForegroundColor Green
   }

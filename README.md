@@ -37,12 +37,18 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ## Claude desktop app: multiple accounts
 
 ```powershell
-aip desktop work             # opens the Claude app as "work" (log in once)
-aip desktop personal         # a second Claude window, signed in separately
-aip desktop main             # your normal account
+aip switch work              # Claude restarts as "work" (new account: sign in once)
+aip switch main              # back to your first account, still signed in
+aip current                  # which account is active, and which are saved
+aip shortcut work            # Start-menu shortcut: one click to switch
 ```
 
-Each account gets its own app window, and all of them can stay open and signed in at once. Switch accounts by switching windows.
+The Claude app supports only one account at a time, so aip swaps accounts: it closes the app, renames the current account's data folder aside, renames the chosen one into place and reopens the app. Renaming is instant, nothing is copied, and no account is ever logged out. Large shared downloads (`vm_bundles`, `claude-code`) stay with the active account so they aren't downloaded again.
+
+Notes:
+- Switching closes the app, so finish or pause running Claude Code sessions first.
+- Each account keeps its own chats, sessions and settings.
+- A log of switches is kept in `~/.aip/switch.log`.
 
 ## Usage
 
