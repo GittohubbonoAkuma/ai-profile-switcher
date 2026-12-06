@@ -8,6 +8,8 @@
     aip list                     show profiles
     aip run <name> [args...]     launch the profile's CLI with its own login
     aip web <name> [url]         open a separate browser profile (claude.ai, chatgpt...)
+    aip desktop <name>           open the Claude desktop app as that account
+                                 (created on first use; "main" = your normal account)
     aip shell <name>             open a PowerShell with the profile active
     aip remove <name>            delete a profile (and its saved login)
 
@@ -67,6 +69,7 @@ switch ($Cmd) {
   'run' {
     $prof = Need $p
     if ($prof.tool -eq 'web') { throw "'$Name' is a web profile. Use: aip web $Name" }
+    if ($prof.tool -eq 'desktop') { throw "'$Name' is a desktop profile. Use: aip desktop $Name" }
     $exe = $Tools[$prof.tool].exe
     $args2 = @($Rest)
     if (-not $exe) { $exe = $args2[0]; $args2 = $args2 | Select-Object -Skip 1 }
@@ -94,6 +97,25 @@ switch ($Cmd) {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $browser) { throw 'Chrome or Edge not found.' }
     Start-Process $browser "--user-data-dir=`"$dir`" --no-first-run --new-window $url"
+  }
+  'desktop' {
+    # Opens the Claude desktop app as this profile: its own window, its own login.
+    if (-not $Name) { throw 'Usage: aip desktop <name>   (or "aip desktop main" for your normal account)' }
+    $exe = Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Select-Object -First 1 -ExpandProperty ExecutablePath
+    if (-not $exe) {
+      $pkg = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1
+      if ($pkg) { $exe = Join-Path $pkg.InstallLocation 'app\Claude.exe' }
+    }
+    if (-not $exe) { $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe" }
+    if (-not (Test-Path $exe)) { throw 'Claude desktop app not found.' }
+    if ($Name -eq 'main') { Start-Process $exe; break }
+    if (-not $p.ContainsKey($Name)) {
+      $p[$Name] = @{ tool = 'desktop'; created = (Get-Date).ToString('s') }; Save-Profiles $p
+      Write-Host "Created desktop profile '$Name'. Log in once in the new window." -ForegroundColor Green
+    }
+    $dir = Join-Path $Root "$Name\desktop"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Start-Process $exe "--user-data-dir=`"$dir`""
   }
   'remove' {
     Need $p | Out-Null

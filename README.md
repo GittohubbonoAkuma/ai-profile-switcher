@@ -34,6 +34,16 @@ If scripts are blocked, allow local scripts for your user:
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
 
+## Claude desktop app: multiple accounts
+
+```powershell
+aip desktop work             # opens the Claude app as "work" (log in once)
+aip desktop personal         # a second Claude window, signed in separately
+aip desktop main             # your normal account
+```
+
+Each account gets its own app window, and all of them can stay open and signed in at once. Switch accounts by switching windows.
+
 ## Usage
 
 ```powershell
