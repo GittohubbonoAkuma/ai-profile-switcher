@@ -10,6 +10,7 @@
     aip web <name> [url]         open a separate browser profile (claude.ai, chatgpt...)
     aip desktop <name>           open the Claude desktop app as that account
                                  (created on first use; "main" = your normal account)
+    aip shortcut <name> [desktop] Start-menu shortcut for that account (or on the Desktop)
     aip shell <name>             open a PowerShell with the profile active
     aip remove <name>            delete a profile (and its saved login)
 
@@ -116,6 +117,24 @@ switch ($Cmd) {
     $dir = Join-Path $Root "$Name\desktop"
     New-Item -ItemType Directory -Force $dir | Out-Null
     Start-Process $exe "--user-data-dir=`"$dir`""
+  }
+  'shortcut' {
+    # Start-menu shortcut that opens the Claude app as this account (local to this PC).
+    if (-not $Name) { throw 'Usage: aip shortcut <name>   (or "main")' }
+    $where = if ($Rest -and $Rest[0] -eq 'desktop') { [Environment]::GetFolderPath('Desktop') }
+             else { Join-Path ([Environment]::GetFolderPath('Programs')) 'AI Profiles' }
+    New-Item -ItemType Directory -Force $where | Out-Null
+    $script = Join-Path $Root 'bin\aip.ps1'
+    if (-not (Test-Path $script)) { $script = $PSCommandPath }
+    $icon = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
+    $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $where "Claude - $Name.lnk"))
+    $lnk.TargetPath = (Get-Command powershell.exe).Source
+    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File `"$script`" desktop $Name"
+    $lnk.WorkingDirectory = $Root
+    if ($icon -and (Test-Path $icon)) { $lnk.IconLocation = "$icon,0" }
+    $lnk.Description = "Open Claude as '$Name'"
+    $lnk.Save()
+    Write-Host "Shortcut created: $($lnk.FullName)" -ForegroundColor Green
   }
   'remove' {
     Need $p | Out-Null
