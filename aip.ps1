@@ -1,0 +1,107 @@
+<#
+  aip - AI Profile switcher
+  Keeps each account's login in its own isolated folder, so you switch
+  accounts instantly without ever logging out.
+
+  Usage:
+    aip add <name> [tool]        create a profile (tool: claude|codex|gemini|web|any)
+    aip list                     show profiles
+    aip run <name> [args...]     launch the profile's CLI with its own login
+    aip web <name> [url]         open a separate browser profile (claude.ai, chatgpt...)
+    aip shell <name>             open a PowerShell with the profile active
+    aip remove <name>            delete a profile (and its saved login)
+
+  How it works: each CLI reads its login/config from a folder chosen by an
+  environment variable. aip points that variable at a per-profile folder.
+#>
+param([Parameter(Position=0)][string]$Cmd = 'list',
+      [Parameter(Position=1)][string]$Name,
+      [Parameter(Position=2, ValueFromRemainingArguments=$true)][string[]]$Rest)
+
+$Root = Join-Path $env:USERPROFILE '.aip'
+$Db   = Join-Path $Root 'profiles.json'
+New-Item -ItemType Directory -Force $Root | Out-Null
+
+# tool -> how to isolate it
+$Tools = @{
+  claude = @{ exe = 'claude'; vars = @('CLAUDE_CONFIG_DIR') }
+  codex  = @{ exe = 'codex';  vars = @('CODEX_HOME') }
+  gemini = @{ exe = 'gemini'; vars = @('GEMINI_CLI_HOME') }
+  # 'any' = generic: fake the home folder (works for most CLIs that store auth in ~)
+  any    = @{ exe = $null;    vars = @('HOME','USERPROFILE') }
+}
+
+function Get-Profiles {
+  if (Test-Path $Db) { $h = @{}; (Get-Content $Db -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value }; $h } else { @{} }
+}
+function Save-Profiles($p) { $p | ConvertTo-Json | Set-Content $Db -Encoding utf8 }
+function Need($p) {
+  if (-not $Name) { throw 'Profile name required.' }
+  if (-not $p.ContainsKey($Name)) { throw "No profile '$Name'. Run: aip list" }
+  $p[$Name]
+}
+function Set-ProfileEnv($prof) {
+  $dir = Join-Path $Root $Name
+  foreach ($v in $Tools[$prof.tool].vars) { Set-Item "env:$v" $dir }
+  $env:AIP_PROFILE = $Name
+}
+
+$p = Get-Profiles
+switch ($Cmd) {
+  'add' {
+    if (-not $Name) { throw 'Usage: aip add <name> [claude|codex|gemini|web|any]' }
+    $tool = if ($Rest) { $Rest[0] } else { 'claude' }
+    if ($tool -ne 'web' -and -not $Tools.ContainsKey($tool)) { throw "Unknown tool '$tool'" }
+    New-Item -ItemType Directory -Force (Join-Path $Root $Name) | Out-Null
+    $p[$Name] = @{ tool = $tool; created = (Get-Date).ToString('s') }
+    Save-Profiles $p
+    Write-Host "Added '$Name' ($tool). First launch: log in once, it is remembered." -ForegroundColor Green
+  }
+  'list' {
+    if ($p.Count -eq 0) { Write-Host 'No profiles yet. Try: aip add work claude'; break }
+    $p.GetEnumerator() | Sort-Object Name | ForEach-Object {
+      $mark = if ($env:AIP_PROFILE -eq $_.Name) { '*' } else { ' ' }
+      '{0} {1,-16} {2}' -f $mark, $_.Name, $_.Value.tool
+    }
+  }
+  'run' {
+    $prof = Need $p
+    if ($prof.tool -eq 'web') { throw "'$Name' is a web profile. Use: aip web $Name" }
+    $exe = $Tools[$prof.tool].exe
+    $args2 = @($Rest)
+    if (-not $exe) { $exe = $args2[0]; $args2 = $args2 | Select-Object -Skip 1 }
+    if (-not $exe) { throw 'For "any" profiles: aip run <name> <command> [args]' }
+    Set-ProfileEnv $prof
+    & $exe @args2
+  }
+  'shell' {
+    $prof = Need $p
+    if ($prof.tool -eq 'web') { throw 'Web profiles have no shell.' }
+    Set-ProfileEnv $prof
+    Write-Host "Profile '$Name' active. Type 'exit' to leave." -ForegroundColor Cyan
+    powershell -NoExit -Command "function prompt { '[$Name] ' + (Get-Location) + '> ' }"
+  }
+  'web' {
+    $prof = Need $p
+    $url = if ($Rest) { $Rest[0] } else { 'https://claude.ai' }
+    $dir = Join-Path $Root "$Name\browser"
+    $browser = @(
+      "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+      "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+      "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe",
+      "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+      "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe"
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $browser) { throw 'Chrome or Edge not found.' }
+    Start-Process $browser "--user-data-dir=`"$dir`" --no-first-run --new-window $url"
+  }
+  'remove' {
+    Need $p | Out-Null
+    $ok = Read-Host "Delete '$Name' and its saved login? (y/N)"
+    if ($ok -eq 'y') {
+      Remove-Item -Recurse -Force (Join-Path $Root $Name) -ErrorAction SilentlyContinue
+      $p.Remove($Name); Save-Profiles $p; Write-Host 'Removed.'
+    }
+  }
+  default { Get-Help $PSCommandPath }
+}
