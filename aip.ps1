@@ -49,6 +49,14 @@ function Set-ProfileEnv($prof) {
   $env:AIP_PROFILE = $Name
 }
 
+$PendingFile = Join-Path $Root 'login-pending'
+function Get-ClaudeExe {
+  $e = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
+  if (-not $e -or -not (Test-Path $e)) { $e = Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Select-Object -First 1 -ExpandProperty ExecutablePath }
+  if (-not $e) { throw 'Claude desktop app not found.' }
+  $e
+}
+
 $p = Get-Profiles
 switch ($Cmd) {
   'add' {
@@ -119,18 +127,25 @@ switch ($Cmd) {
     Start-Process $exe "--user-data-dir=`"$dir`""
   }
   'login' {
-    # Windows sends the browser's "Open Claude" link to the main app, not to the
-    # profile window. This hands that link to the right profile instead.
-    if (-not $Name) { throw 'Usage: aip login <name> [link]   (link defaults to the clipboard)' }
-    $link = if ($Rest) { $Rest[0] } else { (Get-Clipboard -Raw).Trim() }
-    if ($link -notmatch '^claude://') { throw 'No claude:// link found. In the browser, right-click "Open Claude" > Copy link, then run this again.' }
-    $exe = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
-    if (-not $exe -or -not (Test-Path $exe)) { $exe = Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Select-Object -First 1 -ExpandProperty ExecutablePath }
-    if (-not $exe) { throw 'Claude desktop app not found.' }
-    $dir = Join-Path $Root "$Name\desktop"
-    Start-Process $exe "--user-data-dir=`"$dir`" `"$link`""
-    Write-Host "Sign-in link sent to '$Name'." -ForegroundColor Green
+    # Windows sends the browser's "Open Claude" link to the main app. While a login
+    # is pending, aip takes over claude:// links and passes the next one to <name>.
+    # Needs the browser set to open claude:// links with aip-link.exe (one-time).
+    if (-not $Name) { throw 'Usage: aip login <name>' }
+    Set-Content $PendingFile $Name -Encoding utf8
+    Write-Host "Ready. Now click 'Open Claude' in the browser; it will go to '$Name'." -ForegroundColor Green
+    Write-Host "(Only that one link is redirected; after it, links go to your normal account again.)"
   }
+  'route' {
+    # Called by Windows with a claude:// link while a login is pending.
+    $link = $Name
+    if ($link -notmatch '^claude://') { break }
+    $target = if (Test-Path $PendingFile) { (Get-Content $PendingFile -Raw).Trim() } else { $null }
+    Remove-Item $PendingFile -ErrorAction SilentlyContinue
+    $exe = Get-ClaudeExe
+    if ($target) { Start-Process $exe "--user-data-dir=`"$(Join-Path $Root "$target\desktop")`" -- `"$link`"" }
+    else { Start-Process $exe "-- `"$link`"" }
+  }
+  'unlogin' { Remove-Item $PendingFile -ErrorAction SilentlyContinue; 'Pending login cancelled.' }
   'shortcut' {
     # Start-menu shortcut that opens the Claude app as this account (local to this PC).
     if (-not $Name) { throw 'Usage: aip shortcut <name>   (or "main")' }
