@@ -241,11 +241,22 @@ switch ($Cmd) {
     Write-Host "Shortcut created: $($lnk.FullName)" -ForegroundColor Green
   }
   'remove' {
-    Need $p | Out-Null
-    $ok = Read-Host "Delete '$Name' and its saved login? (y/N)"
-    if ($ok -eq 'y') {
+    if (-not $Name) { throw 'Usage: aip remove <name>' }
+    $data = Get-AppData
+    $isApp = Test-Path (Get-Stash $data $Name)
+    if ((Get-Current $data) -eq $Name) { throw "'$Name' is the account open in the Claude app. Switch to another account first: aip switch <other>" }
+    if (-not $isApp -and -not $p.ContainsKey($Name)) { throw "No account or profile named '$Name'. Run: aip list" }
+    $ok = if ($env:AIP_YES) { 'y' } else { Read-Host "Permanently delete '$Name' and its saved login, chats and settings on this PC? This cannot be undone. (y/N)" }
+    if ($ok -ne 'y') { 'Cancelled.'; break }
+    if ($isApp) {
+      Remove-Item -Recurse -Force (Get-Stash $data $Name)
+      Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) "AI Profiles\Claude - $Name.lnk") -ErrorAction SilentlyContinue
+      Write-Host "Claude app account '$Name' removed from this PC." -ForegroundColor Green
+    }
+    if ($p.ContainsKey($Name)) {
       Remove-Item -Recurse -Force (Join-Path $Root $Name) -ErrorAction SilentlyContinue
-      $p.Remove($Name); Save-Profiles $p; Write-Host 'Removed.'
+      $p.Remove($Name); Save-Profiles $p
+      Write-Host "Profile '$Name' removed." -ForegroundColor Green
     }
   }
   default { Get-Help $PSCommandPath }
