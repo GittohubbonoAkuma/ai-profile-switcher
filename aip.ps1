@@ -14,6 +14,7 @@
     aip shell <name>             PowerShell with that CLI profile active
     aip web <name> [url]         separate browser profile (claude.ai, chatgpt...)
     aip list                     show everything
+    aip rename <old> <new>       rename an app account or profile (stays signed in)
     aip remove <name>            delete a profile and its saved login
 
   How the desktop switch works: the Claude app keeps its login in one data
@@ -144,6 +145,36 @@ switch ($Cmd) {
     "Claude app account: " + (Get-Current $data)
     $others = Get-ChildItem (Split-Path $data) -Directory -Filter 'aip-*' | Where-Object Name -ne 'aip-shared' | ForEach-Object { $_.Name.Substring(4) }
     if ($others) { "Also signed in (switch to any): " + ($others -join ', ') }
+  }
+  'rename' {
+    $new = if ($Rest) { $Rest[0] } else { $null }
+    if (-not $Name -or -not $new) { throw 'Usage: aip rename <old> <new>' }
+    if ($new -notmatch '^[A-Za-z0-9_-]+$') { throw 'Use letters, numbers, - or _ only.' }
+    $done = $false
+    # Claude app account
+    $data = Get-AppData
+    if ((Get-Current $data) -eq $Name) {
+      if (Test-Path (Get-Stash $data $new)) { throw "An account named '$new' already exists." }
+      Set-Content (Join-Path $data $Marker) $new -Encoding utf8; $done = $true
+    } elseif (Test-Path (Get-Stash $data $Name)) {
+      if ((Get-Current $data) -eq $new -or (Test-Path (Get-Stash $data $new))) { throw "An account named '$new' already exists." }
+      Rename-Item (Get-Stash $data $Name) ("aip-" + $new); $done = $true
+    }
+    if ($done) {
+      $dir = Join-Path ([Environment]::GetFolderPath('Programs')) 'AI Profiles'
+      $old = Join-Path $dir "Claude - $Name.lnk"
+      if (Test-Path $old) { Remove-Item $old; & $PSCommandPath shortcut $new | Out-Null }
+      Write-Host "Claude app account '$Name' is now '$new'." -ForegroundColor Green
+    }
+    # CLI / web profile
+    if ($p.ContainsKey($Name)) {
+      if ($p.ContainsKey($new)) { throw "A profile named '$new' already exists." }
+      $src = Join-Path $Root $Name
+      if (Test-Path $src) { Rename-Item $src $new }
+      $p[$new] = $p[$Name]; $p.Remove($Name); Save-Profiles $p
+      Write-Host "Profile '$Name' is now '$new'." -ForegroundColor Green; $done = $true
+    }
+    if (-not $done) { throw "No account or profile named '$Name'. Run: aip list" }
   }
   'add' {
     if (-not $Name) { throw 'Usage: aip add <name> [claude|codex|gemini|web|any]' }
