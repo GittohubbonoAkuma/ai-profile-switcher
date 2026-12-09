@@ -6,6 +6,9 @@
   Usage:
     aip switch <name>            switch the Claude desktop app to that account
                                  (new name = new account, sign in once; "main" = your first one)
+    aip open <name>              run a saved account in its own window, alongside the main one
+    aip close <name>             close that account's window
+    aip sync-mcp                 give every account every MCP server (also done on switch/open)
     aip current                  show which account the Claude app is using
     aip shortcut <name>          Start-menu shortcut that switches to that account
 
@@ -81,12 +84,19 @@ function Move-Retry($from, $to) {
   }
   throw "Could not move '$from' (still in use)."
 }
-function Stop-ClaudeApp {
+function Get-AppProcs($folder) {
+  # Claude app processes. $folder = $null -> the main window; otherwise the background
+  # window running from that folder. Other background accounts are left alone.
+  Get-CimInstance Win32_Process -Filter "Name='claude.exe'" | Where-Object {
+    ($_.ExecutablePath -like '*WindowsApps*Claude*' -or $_.ExecutablePath -like '*AnthropicClaude*') -and
+    $(if ($folder) { $_.CommandLine -like "*--user-data-dir=*$folder*" } else { $_.CommandLine -notlike '*--user-data-dir=*' })
+  }
+}
+function Stop-ClaudeApp($folder) {
   if ($env:AIP_NO_APP) { return }
-  $procs = Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*Claude*' -or $_.Path -like '*AnthropicClaude*' }
-  $procs | ForEach-Object { [void]$_.CloseMainWindow() }
-  for ($i = 0; $i -lt 20 -and (Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*Claude*' -or $_.Path -like '*AnthropicClaude*' }); $i++) { Start-Sleep -Milliseconds 500 }
-  Get-Process claude -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*WindowsApps*Claude*' -or $_.Path -like '*AnthropicClaude*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-AppProcs $folder | ForEach-Object { $pr = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { [void]$pr.CloseMainWindow() } }
+  for ($i = 0; $i -lt 20 -and (Get-AppProcs $folder); $i++) { Start-Sleep -Milliseconds 500 }
+  Get-AppProcs $folder | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep 2
 }
 function Start-ClaudeApp {
@@ -96,6 +106,41 @@ function Start-ClaudeApp {
   $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe"
   if (Test-Path $exe) { Start-Process $exe }
 }
+function Remove-SharedCopy($path) {
+  # A background account links to the shared downloads (junction) or has its own copy.
+  if (-not (Test-Path $path)) { return }
+  if ((Get-Item $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { cmd /c rmdir "$path" | Out-Null }   # removes only the link
+  else { Remove-Item -Recurse -Force $path }                                                               # duplicate download
+}
+function Get-AccountFolders($data) {
+  @($data) + @(Get-ChildItem (Split-Path $data) -Directory -Filter 'aip-*' | Where-Object Name -ne 'aip-shared' | ForEach-Object FullName)
+}
+function Sync-Mcp($data) {
+  # Every account gets every MCP server any account has (the active account wins on conflicts).
+  $all = [ordered]@{}
+  foreach ($f in (Get-AccountFolders $data | Sort-Object { $_ -eq $data })) {   # active last, so it wins
+    $cfg = Join-Path $f 'claude_desktop_config.json'
+    if (-not (Test-Path $cfg)) { continue }
+    try { $j = Get-Content $cfg -Raw | ConvertFrom-Json } catch { continue }
+    if ($j.mcpServers) { $j.mcpServers.PSObject.Properties | ForEach-Object { $all[$_.Name] = $_.Value } }
+  }
+  if ($all.Count -eq 0) { return }
+  foreach ($f in Get-AccountFolders $data) {
+    $cfg = Join-Path $f 'claude_desktop_config.json'
+    $j = if (Test-Path $cfg) { try { Get-Content $cfg -Raw | ConvertFrom-Json } catch { $null } } else { [pscustomobject]@{} }
+    if ($null -eq $j) { continue }   # unreadable: leave it alone
+    if (-not $j.mcpServers) { $j | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([pscustomobject]@{}) -Force }
+    $changed = $false
+    foreach ($k in $all.Keys) {
+      if (-not $j.mcpServers.PSObject.Properties[$k]) { $j.mcpServers | Add-Member -NotePropertyName $k -NotePropertyValue $all[$k]; $changed = $true }
+    }
+    if ($changed) {
+      if (Test-Path $cfg) { Copy-Item $cfg "$cfg.aip-bak" -Force }
+      [IO.File]::WriteAllText($cfg, ($j | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding $false))
+      Write-Log "mcp sync: added servers to $f"
+    }
+  }
+}
 function Invoke-Switch($target) {
   # Runs outside the app, because closing the app ends everything started inside it.
   $data = Get-AppData
@@ -103,7 +148,9 @@ function Invoke-Switch($target) {
   Write-Log "switch $cur -> $target"
   if ($cur -eq $target) { Start-ClaudeApp; return }
   $dst = Get-Stash $data $target
-  Stop-ClaudeApp
+  Sync-Mcp $data
+  Stop-ClaudeApp $null                       # the main window
+  if (Test-Path $dst) { Stop-ClaudeApp $dst } # the target, if it was open in the background
   try {
     # 1. take the shared downloads out so they stay with the active account
     $tmp = Join-Path (Split-Path $data) 'aip-shared'
@@ -115,7 +162,12 @@ function Invoke-Switch($target) {
     if (Test-Path $dst) { Move-Retry $dst $data } else { New-Item -ItemType Directory $data | Out-Null }
     Set-Content (Join-Path $data $Marker) $target -Encoding utf8
     # 3. shared downloads back in
-    foreach ($s in $Shared) { $src = Join-Path $tmp $s; if (Test-Path $src) { Move-Retry $src (Join-Path $data $s) } }
+    foreach ($s in $Shared) {
+      $src = Join-Path $tmp $s; $to = Join-Path $data $s
+      if (-not (Test-Path $src)) { continue }
+      Remove-SharedCopy $to
+      Move-Retry $src $to
+    }
     Remove-Item $tmp -ErrorAction SilentlyContinue
     Write-Log "ok, now $target"
   } catch {
@@ -140,6 +192,32 @@ switch ($Cmd) {
     Write-Host "Switching Claude to '$Name'... the app will close and reopen." -ForegroundColor Green
   }
   'do-switch' { Invoke-Switch $Name }
+  'open' {
+    # Run a saved, signed-in account in its own window next to the main one.
+    if (-not $Name) { throw 'Usage: aip open <name>' }
+    $data = Get-AppData
+    if ((Get-Current $data) -eq $Name) { Start-ClaudeApp; 'That account is the main window; brought it up.'; break }
+    $dir = Get-Stash $data $Name
+    if (-not (Test-Path $dir)) { throw "No saved account '$Name'. Create it first with: aip switch $Name" }
+    Sync-Mcp $data
+    # link the big shared downloads instead of downloading them again
+    foreach ($s in $Shared) {
+      $link = Join-Path $dir $s; $real = Join-Path $data $s
+      if ((Test-Path $real) -and -not (Test-Path $link)) { cmd /c mklink /J "$link" "$real" | Out-Null }
+    }
+    if (Get-AppProcs $dir) { "'$Name' is already running."; break }
+    if ($env:AIP_NO_APP) { break }
+    $exe = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
+    if (-not $exe -or -not (Test-Path $exe)) { $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe" }
+    Start-Process $exe "--user-data-dir=`"$dir`""
+    Write-Host "Opened '$Name' in its own window. It keeps running when you switch." -ForegroundColor Green
+  }
+  'close' {
+    if (-not $Name) { throw 'Usage: aip close <name>' }
+    $dir = Get-Stash (Get-AppData) $Name
+    Stop-ClaudeApp $dir; "Closed '$Name'."
+  }
+  'sync-mcp' { Sync-Mcp (Get-AppData); 'MCP servers synced across all accounts. Restart open windows to load new ones.' }
   'current' {
     $data = Get-AppData
     "Claude app account: " + (Get-Current $data)
@@ -249,7 +327,13 @@ switch ($Cmd) {
     $ok = if ($env:AIP_YES) { 'y' } else { Read-Host "Permanently delete '$Name' and its saved login, chats and settings on this PC? This cannot be undone. (y/N)" }
     if ($ok -ne 'y') { 'Cancelled.'; break }
     if ($isApp) {
-      Remove-Item -Recurse -Force (Get-Stash $data $Name)
+      $dir = Get-Stash $data $Name
+      Stop-ClaudeApp $dir
+      foreach ($s in $Shared) {   # unlink shared downloads first so they are never deleted
+        $l = Join-Path $dir $s
+        if ((Test-Path $l) -and ((Get-Item $l -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { cmd /c rmdir "$l" | Out-Null }
+      }
+      Remove-Item -Recurse -Force $dir
       Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) "AI Profiles\Claude - $Name.lnk") -ErrorAction SilentlyContinue
       Write-Host "Claude app account '$Name' removed from this PC." -ForegroundColor Green
     }
