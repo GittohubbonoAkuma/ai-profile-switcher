@@ -300,15 +300,34 @@ switch ($Cmd) {
     # Offer aip as an app that can open claude:// links. Only the user can choose it, in Settings.
     $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
     $c = 'HKCU:\Software\Classes\aip.claude'; $k = 'HKCU:\Software\aip\Capabilities'
+    # Windows Settings does not list script hosts such as powershell.exe, so build a tiny program.
+    # shortcut: needs Windows PowerShell 5.1 (PowerShell 7 cannot build one), ship an exe if that matters.
+    $exe = Join-Path (Split-Path $script) 'aip-link.exe'
+    if (-not (Test-Path $exe)) {
+      Add-Type -OutputType WindowsApplication -OutputAssembly $exe -TypeDefinition @"
+using System; using System.Diagnostics; using System.IO; using System.Reflection; using System.Text.RegularExpressions;
+[assembly: AssemblyTitle("aip")] [assembly: AssemblyProduct("aip")]
+class AipLink {
+  static void Main(string[] a) {
+    if (a.Length != 1 || !Regex.IsMatch(a[0], "^claude://[^\\s\"]+\\z")) return;
+    string s = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "aip.ps1");
+    Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -File \"" + s + "\" route \"" + a[0] + "\"") { UseShellExecute = false, CreateNoWindow = true });
+  }
+}
+"@
+    }
     New-Item -Force "$c\shell\open\command", "$k\URLAssociations" | Out-Null
     Set-Item $c 'aip (Claude account picker)'
     New-ItemProperty $c 'URL Protocol' -Value '' -Force | Out-Null
-    Set-Item "$c\shell\open\command" "`"$((Get-Command powershell.exe).Source)`" -NoProfile -WindowStyle Hidden -File `"$script`" route `"%1`""
+    Set-Item "$c\shell\open\command" "`"$exe`" `"%1`""
     New-ItemProperty $k ApplicationName -Value 'aip' -Force | Out-Null
     New-ItemProperty $k ApplicationDescription -Value 'Sends Claude sign-in links to the right account' -Force | Out-Null
     New-ItemProperty "$k\URLAssociations" claude -Value 'aip.claude' -Force | Out-Null
     New-ItemProperty 'HKCU:\Software\RegisteredApplications' aip -Value 'Software\aip\Capabilities' -Force | Out-Null
-    Start-Process 'ms-settings:defaultapps?registeredAppUser=aip'
+    # tell Windows the list of link apps changed
+    Add-Type -Namespace Aip -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);'
+    [Aip.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (-not $env:AIP_NO_APP) { Start-Process 'ms-settings:defaultapps?registeredAppUser=aip' }
     'In the Settings page that opened, click CLAUDE and choose aip. To undo, choose Claude there.'
   }
   'close' {
