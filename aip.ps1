@@ -8,6 +8,7 @@
                                  (new name = new account, sign in once; "main" = your first one)
     aip open <name>              run a saved account in its own window, alongside the main one
     aip close <name>             close that account's window
+    aip setup-login              one time: let sign-in links go to any open account
     aip sync-mcp                 give every account every MCP server (also done on switch/open)
     aip current                  show which account the Claude app is using
     aip shortcut <name>          Start-menu shortcut that switches to that account
@@ -30,7 +31,7 @@ param([Parameter(Position=0)][string]$Cmd = 'list',
       [Parameter(Position=1)][string]$Name,
       [Parameter(Position=2, ValueFromRemainingArguments=$true)][string[]]$Rest)
 
-$Root = Join-Path $env:USERPROFILE '.aip'
+$Root = if ($env:AIP_HOME) { $env:AIP_HOME } else { Join-Path $env:USERPROFILE '.aip' }   # AIP_HOME: for tests
 $Db   = Join-Path $Root 'profiles.json'
 $Log  = Join-Path $Root 'switch.log'
 New-Item -ItemType Directory -Force $Root | Out-Null
@@ -78,8 +79,11 @@ function Get-Current($data) {
 }
 function Write-Log($msg) { "$(Get-Date -Format s)  $msg" | Add-Content $Log -Encoding utf8 }
 function Move-Retry($from, $to) {
+  # Directory.Move is all-or-nothing. Move-Item is not: on a locked folder it moves
+  # files one by one, which splits an account in two and loses its login key.
+  if (Test-Path -LiteralPath $to) { throw "'$to' already exists." }
   for ($i = 0; $i -lt 40; $i++) {
-    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return }
+    try { [IO.Directory]::Move($from, $to); return }
     catch { Start-Sleep -Milliseconds 500 }
   }
   throw "Could not move '$from' (still in use)."
@@ -97,6 +101,25 @@ function Stop-ClaudeApp($folder) {
   Get-AppProcs $folder | ForEach-Object { $pr = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($pr) { [void]$pr.CloseMainWindow() } }
   for ($i = 0; $i -lt 20 -and (Get-AppProcs $folder); $i++) { Start-Sleep -Milliseconds 500 }
   Get-AppProcs $folder | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  Start-Sleep 2
+}
+function Stop-AllClaude($data) {
+  # Every window has to close: background accounts run programs out of the active folder.
+  if ($env:AIP_NO_APP) { return }
+  $base = Split-Path $data
+  $all = @(Get-CimInstance Win32_Process)
+  $ids = @{}; $all | Where-Object { $_.Name -eq 'claude.exe' -and ($_.ExecutablePath -like '*WindowsApps*Claude*' -or $_.ExecutablePath -like '*AnthropicClaude*' -or $_.ExecutablePath -like "$base\*") } | ForEach-Object { $ids[$_.ProcessId] = $_.CreationDate }
+  do {
+    $n = $ids.Count
+    $all | Where-Object { -not $ids.ContainsKey($_.ProcessId) -and $ids.ContainsKey($_.ParentProcessId) -and $_.CreationDate -ge $ids[$_.ParentProcessId] } | ForEach-Object { $ids[$_.ProcessId] = $_.CreationDate }
+  } while ($ids.Count -gt $n)
+  # Only Claude and its helpers. A browser or editor opened from Claude is left alone.
+  $helpers = 'claude.exe','cmd.exe','powershell.exe','pwsh.exe','bash.exe','sh.exe','node.exe','python.exe','uv.exe','uvx.exe','conhost.exe','git.exe','rg.exe'
+  $kill = @($all | Where-Object { $_.ProcessId -ne $PID -and $ids.ContainsKey($_.ProcessId) -and ($helpers -contains $_.Name -or $_.ExecutablePath -like "$base\*") })
+  $live = { $kill | Where-Object { $q = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; $q -and [math]::Abs(($q.StartTime - $_.CreationDate).TotalSeconds) -lt 2 } }
+  & $live | Where-Object Name -eq 'claude.exe' | ForEach-Object { $q = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($q) { [void]$q.CloseMainWindow() } }
+  for ($i = 0; $i -lt 20 -and (& $live); $i++) { Start-Sleep -Milliseconds 500 }
+  & $live | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep 2
 }
 function Start-ClaudeApp {
@@ -143,40 +166,90 @@ function Sync-Mcp($data) {
 }
 function Invoke-Switch($target) {
   # Runs outside the app, because closing the app ends everything started inside it.
-  $data = Get-AppData
-  $cur = Get-Current $data
-  Write-Log "switch $cur -> $target"
-  if ($cur -eq $target) { Start-ClaudeApp; return }
-  $dst = Get-Stash $data $target
-  Sync-Mcp $data
-  Stop-ClaudeApp $null                       # the main window
-  if (Test-Path $dst) { Stop-ClaudeApp $dst } # the target, if it was open in the background
+  $lock = New-Object Threading.Mutex($false, 'Local\aip-switch')
+  try { $mine = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+  if (-not $mine) { Write-Log "ignored switch to $target (one is already running)"; return }
+  $failed = $null; $reopen = @()
   try {
-    # 1. take the shared downloads out so they stay with the active account
+    $data = Get-AppData
+    $cur = Get-Current $data
+    Write-Log "switch $cur -> $target"
+    if ($cur -eq $target) { Start-ClaudeApp; return }
+    $stash = Get-Stash $data $cur
+    $dst = Get-Stash $data $target
     $tmp = Join-Path (Split-Path $data) 'aip-shared'
-    New-Item -ItemType Directory -Force $tmp | Out-Null
-    foreach ($s in $Shared) { $src = Join-Path $data $s; if (Test-Path $src) { Move-Retry $src (Join-Path $tmp $s) } }
-    # 2. current account aside, target account in (or a fresh folder for a new account)
-    Set-Content (Join-Path $data $Marker) $cur -Encoding utf8
-    Move-Retry $data (Get-Stash $data $cur)
-    if (Test-Path $dst) { Move-Retry $dst $data } else { New-Item -ItemType Directory $data | Out-Null }
-    Set-Content (Join-Path $data $Marker) $target -Encoding utf8
-    # 3. shared downloads back in
+    if (Test-Path $stash) { throw "A second '$cur' folder is in the way: $stash" }
+    if (-not $env:AIP_NO_APP) { $reopen = @(Get-AccountFolders $data | Where-Object { $_ -ne $data -and $_ -ne $dst -and (Get-AppProcs $_) } | ForEach-Object { (Split-Path $_ -Leaf).Substring(4) }) }
+    Stop-AllClaude $data
+    try {
+      Sync-Mcp $data
+      # 1. take the shared downloads out so they stay with the active account
+      New-Item -ItemType Directory -Force $tmp | Out-Null
+      foreach ($s in $Shared) {
+        $src = Join-Path $data $s; $to = Join-Path $tmp $s
+        if (-not (Test-Path $src)) { continue }
+        Remove-SharedCopy $to
+        Move-Retry $src $to
+      }
+      # 2. current account aside, target account in (or a fresh folder for a new account)
+      Set-Content (Join-Path $data $Marker) $cur -Encoding utf8
+      Move-Retry $data $stash
+      if (Test-Path $dst) { Move-Retry $dst $data } else { New-Item -ItemType Directory $data | Out-Null }
+      Set-Content (Join-Path $data $Marker) $target -Encoding utf8
+      Write-Log "ok, now $target"
+    } catch {
+      $failed = "$_"
+      if (-not (Test-Path $data) -and (Test-Path $stash)) { Move-Retry $stash $data }
+    }
+    # 3. shared downloads back in, whichever account ended up active
     foreach ($s in $Shared) {
       $src = Join-Path $tmp $s; $to = Join-Path $data $s
       if (-not (Test-Path $src)) { continue }
       Remove-SharedCopy $to
       Move-Retry $src $to
     }
-    Remove-Item $tmp -ErrorAction SilentlyContinue
-    Write-Log "ok, now $target"
-  } catch {
-    Write-Log "FAILED: $_"
-    # put things back if the active folder went missing
-    if (-not (Test-Path $data) -and (Test-Path (Get-Stash $data $cur))) { Move-Item (Get-Stash $data $cur) $data }
-    foreach ($s in $Shared) { $src = Join-Path $tmp $s; if ((Test-Path $src) -and -not (Test-Path (Join-Path $data $s))) { Move-Item $src (Join-Path $data $s) } }
+    if (-not (Get-ChildItem $tmp -Force -ErrorAction SilentlyContinue)) { Remove-Item $tmp -ErrorAction SilentlyContinue }
+    Start-ClaudeApp
+    foreach ($n in $reopen) { & $PSCommandPath open $n | Out-Null }
+  } catch { $failed = "$failed $_".Trim() }
+  finally { $lock.ReleaseMutex() }
+  if ($failed) {
+    Write-Log "FAILED: $failed"
+    if ($env:AIP_INLINE) { "FAILED: $failed" }
+    else { [void](New-Object -ComObject WScript.Shell).Popup("Could not switch to '$target'. Your accounts were not changed.`n`n$failed", 0, 'aip', 48) }
   }
-  Start-ClaudeApp
+}
+
+function Select-Account($names) {
+  # One button per open account. Guessing could sign the wrong account in, so ask.
+  if ($env:AIP_PICK) { return $env:AIP_PICK }
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  $f = New-Object Windows.Forms.Form -Property @{ Text = 'Claude sign-in'; TopMost = $true; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; Font = (New-Object Drawing.Font 'Segoe UI', 11) }
+  $panel = New-Object Windows.Forms.FlowLayoutPanel -Property @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false; Padding = 16 }
+  $panel.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = 'Which account are you signing in to?'; AutoSize = $true; Margin = 6 }))
+  foreach ($n in $names) {
+    $b = New-Object Windows.Forms.Button -Property @{ Text = $n; Width = 280; Height = 40; Margin = 6; UseMnemonic = $false }
+    $b.Add_Click({ $f.Tag = $this.Text; $f.Close() })
+    $panel.Controls.Add($b)
+  }
+  $f.Controls.Add($panel)
+  $f.Add_Shown({ $f.Activate() })
+  [void]$f.ShowDialog()
+  $f.Tag   # empty when the window was just closed
+}
+function Send-Link($link, $folder) {
+  # $folder = $null -> the main window
+  if ($env:AIP_NO_APP) { "SENT to " + $(if ($folder) { Split-Path $folder -Leaf } else { 'main window' }); return }
+  $pkg = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1
+  $exe = if ($pkg) { Join-Path $pkg.InstallLocation 'app\Claude.exe' } else { "$env:LOCALAPPDATA\AnthropicClaude\claude.exe" }
+  if ($folder) { Start-Process $exe "--user-data-dir=`"$folder`" -- `"$link`""; return }
+  if (-not $pkg) { Start-Process $exe "-- `"$link`""; return }
+  # name the Claude package, or Windows would hand the link straight back to aip
+  [void][Windows.System.Launcher, Windows.System, ContentType = WindowsRuntime]
+  $o = New-Object Windows.System.LauncherOptions
+  $o.TargetApplicationPackageFamilyName = $pkg.PackageFamilyName
+  [void][Windows.System.Launcher]::LaunchUriAsync([Uri]$link, $o)
+  Start-Sleep 3   # the launch is asynchronous; do not exit under it
 }
 
 $p = Get-Profiles
@@ -210,7 +283,33 @@ switch ($Cmd) {
     $exe = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
     if (-not $exe -or -not (Test-Path $exe)) { $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe" }
     Start-Process $exe "--user-data-dir=`"$dir`""
-    Write-Host "Opened '$Name' in its own window. It keeps running when you switch." -ForegroundColor Green
+    Write-Host "Opened '$Name' in its own window." -ForegroundColor Green
+  }
+  'route' {
+    # Windows calls this with every claude:// link. Any web page can open one, so be strict:
+    # a quote or space could smuggle extra options into the app's command line.
+    if ($Rest -or $Name -notmatch '^claude://[^\s"]+$') { throw 'Not a valid claude:// link.' }
+    $data = Get-AppData; $cur = Get-Current $data
+    $open = @(Get-AccountFolders $data | Where-Object { $_ -ne $data -and ($env:AIP_NO_APP -or (Get-AppProcs $_)) } | ForEach-Object { (Split-Path $_ -Leaf).Substring(4) })
+    if ($Name -notlike 'claude://login*' -or -not $open) { Send-Link $Name $null; break }
+    $to = Select-Account (@($open) + $cur)
+    if (-not $to) { break }
+    if ($to -eq $cur) { Send-Link $Name $null } else { Send-Link $Name (Get-Stash $data $to) }
+  }
+  'setup-login' {
+    # Offer aip as an app that can open claude:// links. Only the user can choose it, in Settings.
+    $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
+    $c = 'HKCU:\Software\Classes\aip.claude'; $k = 'HKCU:\Software\aip\Capabilities'
+    New-Item -Force "$c\shell\open\command", "$k\URLAssociations" | Out-Null
+    Set-Item $c 'aip (Claude account picker)'
+    New-ItemProperty $c 'URL Protocol' -Value '' -Force | Out-Null
+    Set-Item "$c\shell\open\command" "`"$((Get-Command powershell.exe).Source)`" -NoProfile -WindowStyle Hidden -File `"$script`" route `"%1`""
+    New-ItemProperty $k ApplicationName -Value 'aip' -Force | Out-Null
+    New-ItemProperty $k ApplicationDescription -Value 'Sends Claude sign-in links to the right account' -Force | Out-Null
+    New-ItemProperty "$k\URLAssociations" claude -Value 'aip.claude' -Force | Out-Null
+    New-ItemProperty 'HKCU:\Software\RegisteredApplications' aip -Value 'Software\aip\Capabilities' -Force | Out-Null
+    Start-Process 'ms-settings:defaultapps?registeredAppUser=aip'
+    'In the Settings page that opened, click CLAUDE and choose aip. To undo, choose Claude there.'
   }
   'close' {
     if (-not $Name) { throw 'Usage: aip close <name>' }

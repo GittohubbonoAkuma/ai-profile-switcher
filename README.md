@@ -41,6 +41,7 @@ aip switch work              # Claude restarts as "work" (new account: sign in o
 aip switch main              # back to your first account, still signed in
 aip open work                # run a saved account in its own window, next to the main one
 aip close work               # close that window
+aip setup-login              # one time: let sign-in links go to any open account
 aip sync-mcp                 # give every account every MCP server (also automatic)
 aip current                  # which account is active, and which are saved
 aip shortcut work            # Start-menu shortcut: one click to switch
@@ -48,10 +49,12 @@ aip shortcut work            # Start-menu shortcut: one click to switch
 
 The Claude app supports only one account at a time, so aip swaps accounts: it closes the app, renames the current account's data folder aside, renames the chosen one into place and reopens the app. Renaming is instant, nothing is copied, and no account is ever logged out. Large shared downloads (`vm_bundles`, `claude-code`) stay with the active account so they aren't downloaded again.
 
-Once an account has signed in (via `aip switch`), `aip open <name>` runs it in a separate window at the same time as the main one, and it keeps running when you switch. MCP servers are merged across all accounts on every switch and open, so each account has every server (the old config is kept as `claude_desktop_config.json.aip-bak`).
+Once an account has signed in (via `aip switch`), `aip open <name>` runs it in a separate window at the same time as the main one, and `aip switch` reopens it afterwards. MCP servers are merged across all accounts on every switch and open, so each account has every server (the old config is kept as `claude_desktop_config.json.aip-bak`).
+
+Windows normally sends every `claude://` sign-in link to the main window. Run `aip setup-login` once and choose **aip** for CLAUDE in the Settings page it opens. After that, when a sign-in comes back from the browser and more than one account is open, aip asks which account it is for. To undo it, choose Claude again on the same Settings page.
 
 Notes:
-- Switching closes the main window, so finish or pause running Claude Code sessions first.
+- Switching closes every Claude window and reopens the background ones, because they share program files with the main window. If a folder is still in use, nothing is changed and aip tells you, so finish or pause running Claude Code sessions first.
 - Each account keeps its own chats, sessions and settings.
 - A log of switches is kept in `~/.aip/switch.log`.
 
