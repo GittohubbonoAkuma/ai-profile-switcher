@@ -39,6 +39,10 @@ try {
     Check "bad link refused: $bad" ($r -eq 'refused')
   }
 
+  $env:AIP_PICK = 'work'
+  & $s pick
+  Check 'picker: opening an account switches nothing' ((Get-Content "$d\Local State") -eq 'MAIN' -and (Get-Content "$w\Local State") -eq 'WORK')
+
   New-Item -ItemType Directory $m | Out-Null
   $out = & $s switch work
   Check 'stray folder: refuses' ("$out" -like '*in the way*' -and (Get-Content "$d\Local State") -eq 'MAIN')

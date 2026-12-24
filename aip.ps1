@@ -11,7 +11,8 @@
     aip setup-login              one time: let sign-in links go to any open account
     aip sync-mcp                 give every account every MCP server (also done on switch/open)
     aip current                  show which account the Claude app is using
-    aip shortcut <name>          Start-menu shortcut that switches to that account
+    aip shortcut [name]          Start-menu shortcut for that account (no name: the account picker)
+    aip pick                     the clickable account picker ("Claude accounts" in the Start menu)
 
     aip add <name> [tool]        CLI profile (tool: claude|codex|gemini|web|any)
     aip run <name> [args...]     launch that CLI with its own login
@@ -220,13 +221,14 @@ function Invoke-Switch($target) {
   }
 }
 
-function Select-Account($names) {
-  # One button per open account. Guessing could sign the wrong account in, so ask.
+$AddNew = '+ Add account'
+function Select-Account($names, $title, $question) {
+  # One button per account.
   if ($env:AIP_PICK) { return $env:AIP_PICK }
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-  $f = New-Object Windows.Forms.Form -Property @{ Text = 'Claude sign-in'; TopMost = $true; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; Font = (New-Object Drawing.Font 'Segoe UI', 11) }
+  $f = New-Object Windows.Forms.Form -Property @{ Text = $title; TopMost = $true; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; AutoSize = $true; AutoSizeMode = 'GrowAndShrink'; Font = (New-Object Drawing.Font 'Segoe UI', 11) }
   $panel = New-Object Windows.Forms.FlowLayoutPanel -Property @{ FlowDirection = 'TopDown'; AutoSize = $true; WrapContents = $false; Padding = 16 }
-  $panel.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = 'Which account are you signing in to?'; AutoSize = $true; Margin = 6 }))
+  $panel.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = $question; AutoSize = $true; Margin = 6 }))
   foreach ($n in $names) {
     $b = New-Object Windows.Forms.Button -Property @{ Text = $n; Width = 280; Height = 40; Margin = 6; UseMnemonic = $false }
     $b.Add_Click({ $f.Tag = $this.Text; $f.Close() })
@@ -273,12 +275,12 @@ switch ($Cmd) {
     $dir = Get-Stash $data $Name
     if (-not (Test-Path $dir)) { throw "No saved account '$Name'. Create it first with: aip switch $Name" }
     Sync-Mcp $data
+    # (if it is already running, launching it again just brings its window forward)
     # link the big shared downloads instead of downloading them again
     foreach ($s in $Shared) {
       $link = Join-Path $dir $s; $real = Join-Path $data $s
       if ((Test-Path $real) -and -not (Test-Path $link)) { cmd /c mklink /J "$link" "$real" | Out-Null }
     }
-    if (Get-AppProcs $dir) { "'$Name' is already running."; break }
     if ($env:AIP_NO_APP) { break }
     $exe = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
     if (-not $exe -or -not (Test-Path $exe)) { $exe = "$env:LOCALAPPDATA\AnthropicClaude\claude.exe" }
@@ -292,26 +294,39 @@ switch ($Cmd) {
     $data = Get-AppData; $cur = Get-Current $data
     $open = @(Get-AccountFolders $data | Where-Object { $_ -ne $data -and ($env:AIP_NO_APP -or (Get-AppProcs $_)) } | ForEach-Object { (Split-Path $_ -Leaf).Substring(4) })
     if ($Name -notlike 'claude://login*' -or -not $open) { Send-Link $Name $null; break }
-    $to = Select-Account (@($open) + $cur)
+    # guessing could sign the wrong account in, so ask
+    $to = Select-Account (@($open) + $cur) 'Claude sign-in' 'Which account are you signing in to?'
     if (-not $to) { break }
     if ($to -eq $cur) { Send-Link $Name $null } else { Send-Link $Name (Get-Stash $data $to) }
   }
   'setup-login' {
+    # The Store version of Claude keeps registry changes made inside it private, so Windows
+    # Settings would never see them. Do the work from a process started outside the app.
+    $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
+    Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = "powershell.exe -NoProfile -WindowStyle Hidden -File `"$script`" do-setup-login" } | Out-Null
+    'Windows Settings will open. Click CLAUDE, choose aip, then Set default. To undo, choose Claude there.'
+  }
+  'do-setup-login' {
     # Offer aip as an app that can open claude:// links. Only the user can choose it, in Settings.
     $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
     $c = 'HKCU:\Software\Classes\aip.claude'; $k = 'HKCU:\Software\aip\Capabilities'
     # Windows Settings does not list script hosts such as powershell.exe, so build a tiny program.
     # shortcut: needs Windows PowerShell 5.1 (PowerShell 7 cannot build one), ship an exe if that matters.
     $exe = Join-Path (Split-Path $script) 'aip-link.exe'
-    if (-not (Test-Path $exe)) {
+    if (Test-Path $exe) { Remove-Item $exe }
+    & {
       Add-Type -OutputType WindowsApplication -OutputAssembly $exe -TypeDefinition @"
 using System; using System.Diagnostics; using System.IO; using System.Reflection; using System.Text.RegularExpressions;
 [assembly: AssemblyTitle("aip")] [assembly: AssemblyProduct("aip")]
 class AipLink {
   static void Main(string[] a) {
-    if (a.Length != 1 || !Regex.IsMatch(a[0], "^claude://[^\\s\"]+\\z")) return;
+    string run;
+    if (a.Length == 0) run = "pick";
+    else if (a.Length == 2 && a[0] == "open" && Regex.IsMatch(a[1], "^[A-Za-z0-9_-]+\\z")) run = "open " + a[1];
+    else if (a.Length == 1 && Regex.IsMatch(a[0], "^claude://[^\\s\"]+\\z")) run = "route \"" + a[0] + "\"";
+    else return;
     string s = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "aip.ps1");
-    Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -File \"" + s + "\" route \"" + a[0] + "\"") { UseShellExecute = false, CreateNoWindow = true });
+    Process.Start(new ProcessStartInfo("powershell.exe", "-NoProfile -File \"" + s + "\" " + run) { UseShellExecute = false, CreateNoWindow = true });
   }
 }
 "@
@@ -328,7 +343,25 @@ class AipLink {
     Add-Type -Namespace Aip -Name Shell -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int e, uint f, IntPtr a, IntPtr b);'
     [Aip.Shell]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $env:AIP_NO_APP) { Start-Process 'ms-settings:defaultapps?registeredAppUser=aip' }
-    'In the Settings page that opened, click CLAUDE and choose aip. To undo, choose Claude there.'
+    & $PSCommandPath shortcut | Out-Null
+  }
+  'pick' {
+    # The clickable switcher: no terminal is visible, so problems go to a message box.
+    try {
+      $data = Get-AppData; $cur = Get-Current $data
+      $names = @($cur) + @(Get-AccountFolders $data | Where-Object { $_ -ne $data } | ForEach-Object { (Split-Path $_ -Leaf).Substring(4) }) + $AddNew
+      $to = Select-Account $names 'Claude accounts' 'Open which account?'
+      if (-not $to) { break }
+      if ($to -eq $AddNew) {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        $to = [Microsoft.VisualBasic.Interaction]::InputBox('Name for the new account (letters, numbers, - or _):', 'Claude accounts').Trim()
+        if (-not $to) { break }
+        if ($to -notmatch '^[A-Za-z0-9_-]+$' -or $to -eq 'shared') { throw 'Use letters, numbers, - or _ only.' }
+        if ($names -contains $to) { throw "An account named '$to' already exists." }
+        New-Item -ItemType Directory (Get-Stash $data $to) | Out-Null
+      }
+      & $PSCommandPath open $to | Out-Null
+    } catch { if ($env:AIP_NO_APP) { throw }; [void](New-Object -ComObject WScript.Shell).Popup("$_", 0, 'Claude accounts', 48) }
   }
   'close' {
     if (-not $Name) { throw 'Usage: aip close <name>' }
@@ -422,17 +455,19 @@ class AipLink {
     Start-Process $browser "--user-data-dir=`"$dir`" --no-first-run --new-window $url"
   }
   'shortcut' {
-    if (-not $Name) { throw 'Usage: aip shortcut <name>' }
+    # no name: the 'Claude accounts' switcher itself
     $where = Join-Path ([Environment]::GetFolderPath('Programs')) 'AI Profiles'
     New-Item -ItemType Directory -Force $where | Out-Null
     $script = Join-Path $Root 'bin\aip.ps1'; if (-not (Test-Path $script)) { $script = $PSCommandPath }
     $icon = Get-AppxPackage -Name 'Claude*' | Select-Object -First 1 | ForEach-Object { Join-Path $_.InstallLocation 'app\Claude.exe' }
-    $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $where "Claude - $Name.lnk"))
-    $lnk.TargetPath = (Get-Command powershell.exe).Source
-    $lnk.Arguments = "-NoProfile -WindowStyle Hidden -File `"$script`" do-switch $Name"
+    $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $where $(if ($Name) { "Claude - $Name.lnk" } else { 'Claude accounts.lnk' })))
+    $exe = Join-Path (Split-Path $script) 'aip-link.exe'
+    if (-not (Test-Path $exe)) { throw 'Run this first: aip setup-login' }
+    $lnk.TargetPath = $exe
+    $lnk.Arguments = if ($Name) { "open $Name" } else { '' }
     $lnk.WorkingDirectory = $Root
     if ($icon -and (Test-Path $icon)) { $lnk.IconLocation = "$icon,0" }
-    $lnk.Description = "Switch Claude to '$Name'"
+    $lnk.Description = if ($Name) { "Open Claude as '$Name'" } else { 'Open any of your Claude accounts' }
     $lnk.Save()
     Write-Host "Shortcut created: $($lnk.FullName)" -ForegroundColor Green
   }

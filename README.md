@@ -36,6 +36,10 @@ Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 
 ## Claude desktop app: multiple accounts
 
+Run `aip setup-login` once. After that there is nothing to type: open **Claude accounts** from the Start menu (or pin it to the taskbar) and click an account. Each account runs in its own full Claude window, side by side. **+ Add account** adds another.
+
+The same things as commands:
+
 ```powershell
 aip switch work              # Claude restarts as "work" (new account: sign in once)
 aip switch main              # back to your first account, still signed in
@@ -44,7 +48,7 @@ aip close work               # close that window
 aip setup-login              # one time: let sign-in links go to any open account
 aip sync-mcp                 # give every account every MCP server (also automatic)
 aip current                  # which account is active, and which are saved
-aip shortcut work            # Start-menu shortcut: one click to switch
+aip shortcut work            # Start-menu shortcut that opens that account
 ```
 
 The Claude app supports only one account at a time, so aip swaps accounts: it closes the app, renames the current account's data folder aside, renames the chosen one into place and reopens the app. Renaming is instant, nothing is copied, and no account is ever logged out. Large shared downloads (`vm_bundles`, `claude-code`) stay with the active account so they aren't downloaded again.
